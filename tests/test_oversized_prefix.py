@@ -425,9 +425,37 @@ def test_existing_summary_integration():
           out[0]["content"].count(compressor.SUMMARY_MARKER) == 1)
 
 
+def test_chunk_cache_thread_safety():
+    print(" chunk cache under concurrent compactions: no errors, cap held")
+    import threading
+    rc = compressor.RollingCompressor()
+    errors = []
+
+    def work(n):
+        try:
+            for i in range(4000):
+                k = f"k{(i + n) % 40}"
+                rc._chunk_cache_put(k, "s" * 10)
+                rc._chunk_cache_get(k)
+                rc._chunk_cache_get(f"k{i % 40}")
+        except Exception as e:  # noqa: BLE001 - collected and asserted below
+            errors.append(f"{type(e).__name__}: {e}")
+
+    threads = [threading.Thread(target=work, args=(n,)) for n in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    check("no errors across 8 threads x 4000 operations", not errors, str(errors[:3]))
+    check("cache never grows past its cap",
+          len(rc._chunk_cache) <= compressor.CHUNK_CACHE_MAX,
+          f"size={len(rc._chunk_cache)}")
+
+
 def main():
     print("issue #14: oversized prefix")
     test_oversized_native()
+    test_chunk_cache_thread_safety()
     test_fast_path_unchanged()
     test_tool_pairing()
     test_single_giant_message()
