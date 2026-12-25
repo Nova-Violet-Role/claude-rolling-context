@@ -25,11 +25,14 @@ Pure stdlib — no external dependencies.
 
 import copy
 import gzip
+import hashlib
 import json
+import math
 import os
 import ssl
 import logging
 import http.client
+from collections import OrderedDict
 from urllib.parse import urlparse
 
 import endpoints
@@ -62,6 +65,22 @@ LEGACY_DEFAULT_MODEL = "claude-haiku-4-5-20251001"
 # non-reasoning model breaks the loop; it forfeits the prompt-cache hit, which
 # is still far cheaper than a session that never compresses again.
 FALLBACK_MODEL = os.environ.get("ROLLING_CONTEXT_FALLBACK_MODEL") or "claude-sonnet-5"
+# Summarizer input budget in estimated tokens (issue #14). compress() always
+# bounded the kept tail, but the summarized prefix was sent in ONE request —
+# a resumed session whose raw transcript runs far past the summarizer window
+# (1.5M tokens observed against a 300k trigger) got "prompt is too long" on
+# every attempt, cooled down, and retried the same oversized prefix forever.
+# A prefix past this budget is summarized in sequential chunks rolled into
+# the running summary, so no summarization request exceeds it by
+# construction. The default sits below the smallest summarizer window in
+# common use with room for system, tools and the summary output itself.
+SUMMARIZER_MAX_INPUT = int(
+    os.environ.get("ROLLING_CONTEXT_SUMMARIZER_MAX_INPUT") or "180000")
+# Completed chunk summaries are cached in-process so a retry after a
+# mid-merge failure re-pays only for the chunk that failed. Bounded, oldest
+# evicted first — unbounded in-process growth is issue #18's complaint and
+# this cache must not feed it.
+CHUNK_CACHE_MAX = 32
 
 ssl_ctx = endpoints.outbound_ssl_context()
 
@@ -274,14 +293,19 @@ class RollingCompressor:
         trigger_tokens: int = 80000,
         target_tokens: int = 40000,
         summarizer_model: str = "",
+        summarizer_max_input: int = None,
     ):
         self.trigger_tokens = trigger_tokens
         self.target_tokens = target_tokens
         # Empty = native mode uses the session's own model (prompt-cache hit);
         # flattened mode falls back to LEGACY_DEFAULT_MODEL.
         self.summarizer_model = summarizer_model
+        self.summarizer_max_input = (
+            SUMMARIZER_MAX_INPUT if summarizer_max_input is None
+            else summarizer_max_input)
         self.compression_count = 0
         self.total_tokens_saved = 0
+        self._chunk_cache = OrderedDict()
 
     def _count_chars(self, messages: list) -> int:
         """Count total characters across all messages."""
@@ -326,6 +350,22 @@ class RollingCompressor:
             accumulated += msg_chars
         return 0
 
+    def _is_safe_boundary(self, messages: list, cut: int) -> bool:
+        """True when messages[cut:] can legally start right after a summary.
+
+        The two rules _safe_cut enforces, as a predicate so the chunk
+        planner (issue #14) applies exactly the same boundary logic instead
+        of a second copy of it. The end of the list is always a boundary.
+        """
+        if cut >= len(messages):
+            return True
+        if cut <= 0:
+            return False
+        m = messages[cut]
+        starts_clean = m.get("role") == "user" and not self._has_tool_result(m)
+        prev_clean = not self._has_tool_use(messages[cut - 1])
+        return starts_clean and prev_clean
+
     def _safe_cut(self, messages: list, cut: int, floor: int) -> int:
         """Walk cut back to a boundary where messages[cut:] is a valid start.
 
@@ -340,10 +380,7 @@ class RollingCompressor:
           tool_results would be orphaned in the kept half.
         """
         while cut > floor:
-            m = messages[cut]
-            starts_clean = m.get("role") == "user" and not self._has_tool_result(m)
-            prev_clean = not self._has_tool_use(messages[cut - 1])
-            if starts_clean and prev_clean:
+            if self._is_safe_boundary(messages, cut):
                 return cut
             cut -= 1
         return cut
@@ -420,6 +457,187 @@ class RollingCompressor:
         return "\n\n".join(parts)
 
     # ------------------------------------------------------------------
+    # Oversized prefix (issue #14): chunk planning, fitting, chunk cache
+    #
+    # The planner is the proved core, ported from the fork's Lean model
+    # (segments/takeGroup/plan in OversizedPrefix.lean): a segment is a
+    # maximal run of messages ending at a safe boundary; the planner groups
+    # whole segments into a chunk, closing it before a segment that would
+    # take it over budget. The model proves the plan drops, duplicates and
+    # reorders nothing, every chunk is non-empty, and — when every segment
+    # fits the budget — every chunk fits. A segment larger than the whole
+    # budget is bounded by truncation in _fit_chunk, and a chunk the
+    # endpoint still rejects as too long is split in half and retried.
+    # ------------------------------------------------------------------
+
+    def _summary_messages(self, summary: str) -> list:
+        """The [summary, ack] pair that replaces a summarized prefix, in the
+        exact shape compress() has always injected."""
+        return [
+            {
+                "role": "user",
+                "content": (
+                    f"{SUMMARY_MARKER}\n"
+                    f"{summary}\n"
+                    f"{SUMMARY_END_MARKER}\n\n"
+                    "The above is a chronological summary of our earlier conversation. "
+                    "All file paths, decisions, and code changes are preserved. "
+                    "Continue from where we left off."
+                ),
+            },
+            {
+                "role": "assistant",
+                "content": (
+                    "I have the full context from our previous conversation — "
+                    "the timeline, all files modified, decisions made, and current state. "
+                    "Continuing from where we left off."
+                ),
+            },
+        ]
+
+    def _token_scale(self, messages: list, real_token_count: int = None):
+        """Estimated tokens per counted char, and where the estimate came from.
+
+        With a real API count for the whole request, apportion it by the same
+        _count_chars proportions compress() already uses for its reduction
+        log. Without one, chars/4 — and the caller logs that it guessed."""
+        total_chars = self._count_chars(messages)
+        if real_token_count and real_token_count > 0 and total_chars > 0:
+            return real_token_count / total_chars, "real token count"
+        return 0.25, "chars/4 fallback (no real token count)"
+
+    def _estimate_tokens(self, messages: list, scale: float) -> int:
+        return math.ceil(self._count_chars(messages) * scale)
+
+    def _estimate_text_tokens(self, text: str, scale: float) -> int:
+        return math.ceil(len(text) * scale)
+
+    def _take_chunk(self, messages: list, pos: int, end: int, scale: float,
+                    budget: int) -> int:
+        """End index of the next chunk starting at pos (pos < end).
+
+        Groups whole safe segments: the chunk closes before the first
+        segment that would take it over budget, never inside a segment.
+        Always makes progress: the chunk contains at least one segment,
+        even if that segment alone exceeds the budget."""
+        acc_tokens = 0
+        chunk_end = pos
+        seg_start = pos
+        while seg_start < end:
+            seg_end = seg_start
+            seg_tokens = 0
+            while seg_end < end:
+                seg_tokens += self._estimate_tokens([messages[seg_end]], scale)
+                seg_end += 1
+                if self._is_safe_boundary(messages, seg_end):
+                    break
+            if chunk_end > pos and acc_tokens + seg_tokens > budget:
+                break
+            acc_tokens += seg_tokens
+            chunk_end = seg_end
+            seg_start = seg_end
+        return chunk_end
+
+    def _split_point(self, chunk: list) -> int:
+        """A safe internal boundary of chunk near its middle, or 0 if none.
+
+        Walks back from the middle with _safe_cut; if that reaches the
+        start, walks forward to the first safe boundary instead."""
+        mid = len(chunk) // 2
+        cut = self._safe_cut(chunk, mid, 0)
+        if 0 < cut < len(chunk):
+            return cut
+        for i in range(1, len(chunk)):
+            if self._is_safe_boundary(chunk, i):
+                return i
+        return 0
+
+    @staticmethod
+    def _is_prompt_too_long(exc: Exception) -> bool:
+        msg = str(exc).lower()
+        return "prompt is too long" in msg or "prompt_too_long" in msg
+
+    def _string_fields(self, node, out):
+        """Collect (container, key, value) for every text-bearing string in a
+        message: text blocks and tool_result contents, wherever they nest."""
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if key in ("text", "content") and isinstance(value, str):
+                    out.append((node, key, value))
+                else:
+                    self._string_fields(value, out)
+        elif isinstance(node, list):
+            for item in node:
+                self._string_fields(item, out)
+
+    def _truncate_largest(self, chunk: list, excess_chars: int) -> bool:
+        """Middle-truncate the largest text in chunk by about excess_chars.
+        Head and tail kept, truncation marked, sizes logged. Returns False
+        when nothing in the chunk can shrink further."""
+        fields = []
+        for msg in chunk:
+            content = msg.get("content")
+            if isinstance(content, str):
+                fields.append((msg, "content", content))
+            else:
+                self._string_fields(content, fields)
+        fields = [f for f in fields if len(f[2]) > 400]
+        if not fields:
+            return False
+        container, key, text = max(fields, key=lambda f: len(f[2]))
+        removed = min(excess_chars, len(text) - 200)
+        if removed <= 0:
+            return False
+        marker = (f"\n...[truncated {removed:,} chars in the middle to fit "
+                  f"the summarizer budget]...\n")
+        keep = len(text) - removed - len(marker)
+        head = keep * 3 // 4
+        tail = keep - head
+        container[key] = text[:head] + marker + (text[-tail:] if tail > 0 else "")
+        log.info(
+            f"Oversized content middle-truncated: {len(text):,} -> "
+            f"{len(container[key]):,} chars (removed {removed:,})")
+        return True
+
+    def _fit_chunk(self, chunk: list, scale: float, budget: int) -> list:
+        """Copy of chunk brought within budget by truncation, if it is over.
+
+        A chunk goes over only when no safe boundary let the planner close
+        it in time, or when a single message exceeds the whole budget.
+        Messages are truncated largest-first in the copy only; the original
+        conversation is never touched and no message is dropped whole."""
+        if self._estimate_tokens(chunk, scale) <= budget:
+            return chunk
+        fitted = copy.deepcopy(chunk)
+        while self._estimate_tokens(fitted, scale) > budget:
+            excess_chars = math.ceil(
+                (self._estimate_tokens(fitted, scale) - budget) / scale)
+            if not self._truncate_largest(fitted, excess_chars):
+                log.warning(
+                    "Chunk cannot be truncated further; sending at "
+                    f"~{self._estimate_tokens(fitted, scale):,} estimated "
+                    f"tokens over budget {budget:,}")
+                break
+        return fitted
+
+    def _chunk_cache_key(self, mode: str, incoming_summary: str, chunk: list) -> str:
+        raw = json.dumps({"mode": mode, "summary": incoming_summary, "chunk": chunk},
+                         sort_keys=True, default=str)
+        return hashlib.sha256(raw.encode("utf-8", errors="replace")).hexdigest()
+
+    def _chunk_cache_get(self, key: str):
+        if key in self._chunk_cache:
+            self._chunk_cache.move_to_end(key)
+            return self._chunk_cache[key]
+        return None
+
+    def _chunk_cache_put(self, key: str, summary: str):
+        self._chunk_cache[key] = summary
+        self._chunk_cache.move_to_end(key)
+        while len(self._chunk_cache) > CHUNK_CACHE_MAX:
+            self._chunk_cache.popitem(last=False)
+
+    # ------------------------------------------------------------------
     # Native mode: clone the session's own request, append "compact this"
     # ------------------------------------------------------------------
 
@@ -443,13 +661,16 @@ class RollingCompressor:
         return count
 
     def _summarize_native(self, payload: dict, messages: list, cut: int, auth_headers: dict) -> str:
+        return self._summarize_native_convo(payload, list(messages[:cut]), auth_headers)
+
+    def _summarize_native_convo(self, payload: dict, convo_in: list, auth_headers: dict) -> str:
         """Send the session's own request shape with a compact instruction.
 
         The conversation prefix is identical to what Claude Code just sent, so
         upstream serves it from the prompt cache, and subscription OAuth
         classification sees genuine Claude Code session traffic.
         """
-        convo = list(messages[:cut])
+        convo = list(convo_in)
 
         # Place a cache breakpoint on the last conversation message (budget
         # permitting, max 4 per request) so the lookup reads the deepest
@@ -511,6 +732,90 @@ class RollingCompressor:
         raise RuntimeError(
             f"Summarization returned empty text on {model} ({_describe(diag)}) "
             f"and on {FALLBACK_MODEL} ({_describe(diag2)})")
+
+    def _merge_chunk_native(self, payload: dict, chunk: list, summary: str,
+                            prefix: list, scale: float, auth_headers: dict,
+                            label: str) -> str:
+        """Summarize one native chunk into the running summary.
+
+        prefix is what rides before the chunk in the request: the original
+        messages[:start_idx] for the first chunk (the exact clone native
+        mode exists for, cache read included), the [summary, ack] pair
+        after that. A chunk the endpoint still rejects as too long splits
+        at a safe cut and each half merges in order, down to a single
+        message fitted by truncation — only a rejection at that floor
+        propagates."""
+        overhead = (self._estimate_tokens(prefix, scale)
+                    + self._estimate_text_tokens(NATIVE_COMPACT_PROMPT, scale))
+        budget = max(1, self.summarizer_max_input - overhead)
+        fitted = self._fit_chunk(chunk, scale, budget)
+        while True:
+            key = self._chunk_cache_key("native", summary, prefix + fitted)
+            cached = self._chunk_cache_get(key)
+            if cached is not None:
+                log.info(f"Chunk {label}: cache hit, reusing summary "
+                         f"({len(cached):,} chars)")
+                return cached
+            est = self._estimate_tokens(fitted, scale)
+            try:
+                result = self._summarize_native_convo(
+                    payload, prefix + fitted, auth_headers)
+            except RuntimeError as e:
+                if self._is_prompt_too_long(e):
+                    if len(chunk) > 1:
+                        cut = self._split_point(chunk)
+                        if cut:
+                            log.info(
+                                f"Chunk {label} rejected as too long; "
+                                f"splitting at {cut} of {len(chunk)} and "
+                                "retrying halves")
+                            summary = self._merge_chunk_native(
+                                payload, chunk[:cut], summary, prefix, scale,
+                                auth_headers, f"{label}a")
+                            return self._merge_chunk_native(
+                                payload, chunk[cut:], summary,
+                                self._summary_messages(summary), scale,
+                                auth_headers, f"{label}b")
+                    smaller = self._fit_chunk(chunk, scale, max(1, est // 2))
+                    if self._count_chars(smaller) < self._count_chars(fitted):
+                        log.info(
+                            f"Chunk {label} at its split floor and still too "
+                            f"long; truncating to ~{self._estimate_tokens(smaller, scale):,} "
+                            "estimated tokens and retrying")
+                        fitted = smaller
+                        continue
+                raise
+            self._chunk_cache_put(key, result)
+            log.info(f"Chunk {label}: {len(chunk)} messages, ~{est:,} "
+                     f"estimated tokens -> summary {len(result):,} chars "
+                     "(cache miss)")
+            return result
+
+    def _summarize_native_chunked(self, payload: dict, messages: list,
+                                  start_idx: int, keep_from_idx: int,
+                                  scale: float, auth_headers: dict) -> str:
+        """Roll an oversized prefix into one summary, chunk by chunk, in
+        chronological order. The final chunk carries the most recent real
+        request before the cut, so the final summary's Active Goal is
+        correct by construction — intermediate summaries naming an older
+        request as current are expected and must not be 'fixed'."""
+        summary = self._extract_summary(messages) if start_idx else ""
+        prefix = list(messages[:start_idx])
+        pos = start_idx
+        index = 0
+        while pos < keep_from_idx:
+            overhead = (self._estimate_tokens(prefix, scale)
+                        + self._estimate_text_tokens(NATIVE_COMPACT_PROMPT, scale))
+            budget = max(1, self.summarizer_max_input - overhead)
+            end = self._take_chunk(messages, pos, keep_from_idx, scale, budget)
+            index += 1
+            summary = self._merge_chunk_native(
+                payload, messages[pos:end], summary, prefix, scale,
+                auth_headers, f"{index} [{pos}:{end}]")
+            pos = end
+            prefix = self._summary_messages(summary)
+        log.info(f"Oversized prefix summarized in {index} chunk(s), native mode")
+        return summary
 
     def _native_request(self, body: dict, auth_headers: dict):
         """POST one native compaction request; return (text, diagnostics)."""
@@ -622,6 +927,90 @@ class RollingCompressor:
             f"Summarizer at {SUMMARIZER_BASE_URL} returned no text block; "
             f"response: {json.dumps(data)[:300]}")
 
+    def _flattened_prompt(self, chunk: list, summary: str) -> str:
+        """The standalone flattened prompt for one chunk, with the running
+        summary in the existing integrate-and-extend section."""
+        existing_section = ""
+        if summary:
+            existing_section = (
+                "EXISTING ROLLING SUMMARY FROM PREVIOUS COMPRESSIONS "
+                "(integrate this timeline with the new conversation below — "
+                "keep all details, extend the timeline):\n"
+                f"{summary}\n\n"
+            )
+        return SUMMARIZE_PROMPT.format(
+            existing_summary_section=existing_section,
+            conversation=self._messages_to_text(chunk),
+        )
+
+    def _merge_chunk_flattened(self, chunk: list, summary: str, scale: float,
+                               auth_headers: dict, session_model: str,
+                               label: str) -> str:
+        overhead = (self._estimate_text_tokens(summary, scale)
+                    + self._estimate_text_tokens(SUMMARIZE_PROMPT, scale))
+        budget = max(1, self.summarizer_max_input - overhead)
+        fitted = self._fit_chunk(chunk, scale, budget)
+        while True:
+            key = self._chunk_cache_key("flattened", summary, fitted)
+            cached = self._chunk_cache_get(key)
+            if cached is not None:
+                log.info(f"Chunk {label}: cache hit, reusing summary "
+                         f"({len(cached):,} chars)")
+                return cached
+            est = self._estimate_tokens(fitted, scale)
+            try:
+                result = self._summarize_flattened(
+                    self._flattened_prompt(fitted, summary), auth_headers,
+                    model_override=session_model)
+            except RuntimeError as e:
+                if self._is_prompt_too_long(e):
+                    if len(chunk) > 1:
+                        cut = self._split_point(chunk)
+                        if cut:
+                            log.info(
+                                f"Chunk {label} rejected as too long; "
+                                f"splitting at {cut} of {len(chunk)} and "
+                                "retrying halves")
+                            summary = self._merge_chunk_flattened(
+                                chunk[:cut], summary, scale, auth_headers,
+                                session_model, f"{label}a")
+                            return self._merge_chunk_flattened(
+                                chunk[cut:], summary, scale, auth_headers,
+                                session_model, f"{label}b")
+                    smaller = self._fit_chunk(chunk, scale, max(1, est // 2))
+                    if self._count_chars(smaller) < self._count_chars(fitted):
+                        log.info(
+                            f"Chunk {label} at its split floor and still too "
+                            f"long; truncating to ~{self._estimate_tokens(smaller, scale):,} "
+                            "estimated tokens and retrying")
+                        fitted = smaller
+                        continue
+                raise
+            self._chunk_cache_put(key, result)
+            log.info(f"Chunk {label}: {len(chunk)} messages, ~{est:,} "
+                     f"estimated tokens -> summary {len(result):,} chars "
+                     "(cache miss)")
+            return result
+
+    def _summarize_flattened_chunked(self, messages: list, start_idx: int,
+                                     keep_from_idx: int, summary: str,
+                                     scale: float, auth_headers: dict,
+                                     session_model: str) -> str:
+        pos = start_idx
+        index = 0
+        while pos < keep_from_idx:
+            overhead = (self._estimate_text_tokens(summary, scale)
+                        + self._estimate_text_tokens(SUMMARIZE_PROMPT, scale))
+            budget = max(1, self.summarizer_max_input - overhead)
+            end = self._take_chunk(messages, pos, keep_from_idx, scale, budget)
+            index += 1
+            summary = self._merge_chunk_flattened(
+                messages[pos:end], summary, scale, auth_headers,
+                session_model, f"{index} [{pos}:{end}]")
+            pos = end
+        log.info(f"Oversized prefix summarized in {index} chunk(s), flattened mode")
+        return summary
+
     # ------------------------------------------------------------------
 
     def compress(self, messages: list, auth_headers: dict, real_token_count: int = None,
@@ -655,11 +1044,42 @@ class RollingCompressor:
 
         recent_messages = messages[keep_from_idx:]
 
+        # Summarizer input budget (issue #14): estimate what one request
+        # would carry. Within budget, the request sent is exactly the
+        # request sent before this budget existed; past it, the prefix
+        # rolls through in chunks. An estimate that fits but is still
+        # rejected as too long falls into the chunked path too — the
+        # estimate is an apportionment, not the endpoint's tokenizer.
+        scale, scale_source = self._token_scale(messages, real_token_count)
+        if not (real_token_count and real_token_count > 0):
+            log.info(f"Summarizer budget estimated by {scale_source}")
+
         use_native = NATIVE_MODE and payload is not None
         if use_native:
+            prefix_est = (self._estimate_tokens(messages[:keep_from_idx], scale)
+                          + self._estimate_text_tokens(NATIVE_COMPACT_PROMPT, scale))
             try:
-                new_summary = self._summarize_native(
-                    payload, messages, keep_from_idx, auth_headers)
+                if prefix_est > self.summarizer_max_input:
+                    log.info(
+                        f"Summarized prefix estimated ~{prefix_est:,} tokens, "
+                        f"over the {self.summarizer_max_input:,} budget "
+                        f"({scale_source}); summarizing in chunks")
+                    new_summary = self._summarize_native_chunked(
+                        payload, messages, start_idx, keep_from_idx, scale,
+                        auth_headers)
+                else:
+                    try:
+                        new_summary = self._summarize_native(
+                            payload, messages, keep_from_idx, auth_headers)
+                    except RuntimeError as e:
+                        if not self._is_prompt_too_long(e):
+                            raise
+                        log.info(
+                            "Prefix estimated within budget but rejected as "
+                            "too long; summarizing in chunks")
+                        new_summary = self._summarize_native_chunked(
+                            payload, messages, start_idx, keep_from_idx,
+                            scale, auth_headers)
             except Exception as e:
                 if not NATIVE_FALLBACK:
                     raise
@@ -677,50 +1097,40 @@ class RollingCompressor:
             if not to_compress:
                 log.info("Nothing to compress")
                 return None
-            conversation_text = self._messages_to_text(to_compress)
-            existing_section = ""
-            if existing_summary:
-                existing_section = (
-                    "EXISTING ROLLING SUMMARY FROM PREVIOUS COMPRESSIONS "
-                    "(integrate this timeline with the new conversation below — "
-                    "keep all details, extend the timeline):\n"
-                    f"{existing_summary}\n\n"
-                )
-            prompt = SUMMARIZE_PROMPT.format(
-                existing_summary_section=existing_section,
-                conversation=conversation_text,
-            )
-            log.info(
-                f"Summarizing {keep_from_idx - start_idx} messages "
-                f"({len(conversation_text):,} chars, flattened)..."
-            )
             session_model = (payload or {}).get("model", "") if NATIVE_FALLBACK else ""
-            new_summary = self._summarize_flattened(
-                prompt, auth_headers, model_override=session_model)
+            span_est = (self._estimate_tokens(to_compress, scale)
+                        + self._estimate_text_tokens(existing_summary, scale)
+                        + self._estimate_text_tokens(SUMMARIZE_PROMPT, scale))
+            if span_est > self.summarizer_max_input:
+                log.info(
+                    f"Summarized span estimated ~{span_est:,} tokens, over "
+                    f"the {self.summarizer_max_input:,} budget "
+                    f"({scale_source}); summarizing in chunks (flattened)")
+                new_summary = self._summarize_flattened_chunked(
+                    messages, start_idx, keep_from_idx, existing_summary,
+                    scale, auth_headers, session_model)
+            else:
+                prompt = self._flattened_prompt(to_compress, existing_summary)
+                log.info(
+                    f"Summarizing {keep_from_idx - start_idx} messages "
+                    f"({len(prompt):,} chars, flattened)..."
+                )
+                try:
+                    new_summary = self._summarize_flattened(
+                        prompt, auth_headers, model_override=session_model)
+                except RuntimeError as e:
+                    if not self._is_prompt_too_long(e):
+                        raise
+                    log.info(
+                        "Span estimated within budget but rejected as too "
+                        "long; summarizing in chunks (flattened)")
+                    new_summary = self._summarize_flattened_chunked(
+                        messages, start_idx, keep_from_idx, existing_summary,
+                        scale, auth_headers, session_model)
 
         log.info(f"Summary generated: {len(new_summary):,} chars")
 
-        summary_message = {
-            "role": "user",
-            "content": (
-                f"{SUMMARY_MARKER}\n"
-                f"{new_summary}\n"
-                f"{SUMMARY_END_MARKER}\n\n"
-                "The above is a chronological summary of our earlier conversation. "
-                "All file paths, decisions, and code changes are preserved. "
-                "Continue from where we left off."
-            ),
-        }
-        ack_message = {
-            "role": "assistant",
-            "content": (
-                "I have the full context from our previous conversation — "
-                "the timeline, all files modified, decisions made, and current state. "
-                "Continuing from where we left off."
-            ),
-        }
-
-        compressed = [summary_message, ack_message] + recent_messages
+        compressed = self._summary_messages(new_summary) + recent_messages
 
         original_chars = self._count_chars(messages)
         compressed_chars = self._count_chars(compressed)
