@@ -154,6 +154,13 @@ FAILURE_COOLDOWN = int(os.environ.get("ROLLING_CONTEXT_FAILURE_COOLDOWN") or "30
 # entry — which is why only ~21% of eligible requests were ever injected (#8).
 MAX_CONCURRENT_COMPACTIONS = max(
     1, int(os.environ.get("ROLLING_CONTEXT_MAX_CONCURRENT") or "4"))
+# Cap on stored compressions (issue #18). Entries used to leave the store
+# only on failure paths, so a long-running shared proxy accumulated every
+# compression it ever made and RSS climbed until restart; find_match also
+# scans the whole list per request. Least-recently matched entries are
+# evicted past this many; in-flight entries are never evicted.
+MAX_STORED_COMPRESSIONS = max(
+    1, int(os.environ.get("ROLLING_CONTEXT_MAX_STORED") or "200"))
 
 ssl_ctx = endpoints.outbound_ssl_context()
 _parsed_upstream = urlparse(UPSTREAM_URL)
@@ -362,11 +369,48 @@ class CompressionStore:
     Stores a list of compressions. Each has original_hashes (what was compressed)
     and prefix (the replacement). On ANY request, scans messages — if the hashes
     match a stored compression, replaces them with the prefix.
+
+    The list is kept least-recently matched first and bounded (issue #18):
+    find_match moves its winner to the end, add() appends at the end and
+    evicts the first unprotected entry from the front while over the cap.
+    The fork's Lean model of this rule (BoundedStore.lean) proves eviction
+    ends within cap unless every remaining entry is protected, and never
+    removes a protected entry.
     """
 
-    def __init__(self):
+    def __init__(self, max_stored: int = MAX_STORED_COMPRESSIONS):
         self._lock = threading.Lock()
-        self._compressions = []  # list of compression entries
+        self._compressions = []  # list of compression entries, LRU order
+        self.max_stored = max_stored
+
+    @staticmethod
+    def _is_protected(entry: dict) -> bool:
+        """In-flight work is never evicted: the compression thread is still
+        starting or running, or its finished result is waiting to inject."""
+        if entry.get("in_flight"):
+            return True
+        if entry.get("pending") is not None:
+            return True
+        thread = entry.get("thread")
+        return thread is not None and thread.is_alive()
+
+    def _evict_locked(self, protect: dict = None):
+        """Drop least-recently matched unprotected entries down to the cap.
+        Caller holds the lock. The store may stay over cap only while every
+        candidate is protected."""
+        evicted = 0
+        while len(self._compressions) > self.max_stored:
+            victim = next(
+                (i for i, e in enumerate(self._compressions)
+                 if e is not protect and not self._is_protected(e)),
+                None)
+            if victim is None:
+                break
+            del self._compressions[victim]
+            evicted += 1
+        if evicted:
+            log.debug(f"[STORE] Evicted {evicted} stored compression(s); "
+                      f"{len(self._compressions)} remain (cap {self.max_stored})")
 
     def find_match(self, msg_hashes: list, messages: list = None):
         """Find a compression whose hash chain appears in msg_hashes.
@@ -424,6 +468,10 @@ class CompressionStore:
                                 f"  STORED:   {s_content}\n"
                                 f"  INCOMING: {i_content}"
                             )
+            if best is not None:
+                # Least-recently matched first: the winner just matched.
+                self._compressions.remove(best)
+                self._compressions.append(best)
             return best, best_end
 
     def add(self) -> dict:
@@ -433,9 +481,11 @@ class CompressionStore:
             "pending": None,         # pending compression result
             "pending_hashes": None,  # hashes for pending
             "thread": None,          # background compression thread
+            "in_flight": True,       # until the background thread finishes
         }
         with self._lock:
             self._compressions.append(entry)
+            self._evict_locked(protect=entry)
         return entry
 
     def remove(self, entry: dict):
@@ -594,7 +644,11 @@ def _do_background_compression(entry: dict, messages: list, auth_headers: dict,
         key_hashes = _hash_messages(summarized[start:])
         entry["pending"] = prefix
         entry["pending_hashes"] = key_hashes
-        entry["_debug_messages"] = summarized[start:]  # for mismatch debugging
+        # A full copy of the summarized messages, read only by the DEBUG
+        # mismatch dump in find_match. Storing it always made every stored
+        # compression carry its whole source conversation (issue #18).
+        if log.isEnabledFor(logging.DEBUG):
+            entry["_debug_messages"] = summarized[start:]
         log.info(
             f"[BG] Compression ready: "
             f"{compressor._count_chars(prefix):,} chars "
@@ -610,6 +664,10 @@ def _do_background_compression(entry: dict, messages: list, auth_headers: dict,
             exc_info=True,
         )
         entry["pending"] = None
+    finally:
+        # A ready result stays protected via entry["pending"] until it is
+        # injected; a failed or empty entry becomes evictable here.
+        entry["in_flight"] = False
 
 
 class ProxyHandler(BaseHTTPRequestHandler):
