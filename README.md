@@ -287,6 +287,7 @@ All settings via environment variables (all optional — defaults work great):
 | `ROLLING_CONTEXT_SUMMARIZER_FORMAT` | `anthropic` | `openai` = /v1/chat/completions for OpenAI-compatible endpoints |
 | `ROLLING_CONTEXT_FAILURE_COOLDOWN` | `300` | Seconds to wait before retrying after a failed compression |
 | `ROLLING_CONTEXT_FALLBACK_MODEL` | `claude-sonnet-5` | Model for the one retry when native compaction returns a 200 with no text (a refusal or a thinking-only answer on reasoning models) |
+| `ROLLING_CONTEXT_SUMMARIZER_MAX_INPUT` | `180000` | Summarizer input budget in estimated tokens. A prefix past it is summarized in sequential chunks rolled into the running summary, so no single summarization request exceeds it |
 | `ROLLING_CONTEXT_DISABLE` | *(unset)* | `1` = off everywhere; wins over `/rolling-context:on --global` |
 | `ROLLING_CONTEXT_HOME` | `~/.claude-rolling-context` | Where the machine-wide off flag lives |
 | `ROLLING_CONTEXT_MAX_CONCURRENT` | `4` | Background compactions allowed at once across all conversations. A conversation with no summary yet is admitted past this (up to 2x) rather than be starved |
@@ -443,6 +444,25 @@ certifi is not importable and the OS store is also empty, the proxy logs an
 actionable warning and the `502` body now names the real cause (run
 `pip install certifi` or the Python installer's `Install Certificates.command`,
 then restart the proxy) instead of passing through a bare SSL error.
+
+### Resuming a session whose transcript is far past the summarizer window
+
+Claude Code's own resume meter counts the uncompressed transcript on disk, so
+a resumed session can arrive far larger than anything the proxy signalled —
+1.5M tokens observed against a 300k trigger (issue #14). The kept tail was
+always bounded, but the prefix being summarized was not: it went out in one
+request, the summarizer answered `400 prompt is too long`, the conversation
+cooled down, and the same oversized prefix was retried forever. Since v1.14.0
+the prefix is measured against a summarizer input budget
+(`ROLLING_CONTEXT_SUMMARIZER_MAX_INPUT`, default `180000` estimated tokens).
+A prefix within budget is sent exactly as before, in one request. A prefix
+past it is summarized in sequential chunks at legal conversation boundaries,
+each chunk rolled into the running summary, so the resumed session compresses
+on the first attempt; a chunk the endpoint still rejects is split and retried
+instead of earning the failure cooldown. Lower the budget if you point the
+summarizer at a model with a smaller window. The transcript on disk is never
+rewritten — only Claude Code can fix its resume meter; the proxy now survives
+what the meter reports.
 
 ## Debug
 
