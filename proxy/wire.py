@@ -129,10 +129,18 @@ def wire_env(name: str, env: dict, ca_cert_path: str, notes=None) -> dict:
     # A local plain-HTTP endpoint chain (issue #16, below) is already wired
     # by one of the family: leave the whole env exactly as it is, whichever
     # plugin is asking. Rewiring over it is how a working user proxy got
-    # its upstream silently replaced with api.anthropic.com.
+    # its upstream silently replaced with api.anthropic.com. The chain is
+    # only real while the base URL still points at a family core; a saved
+    # original whose base was since edited by hand is stale bookkeeping,
+    # and honouring it would wedge every future wiring forever.
     if (env.get("PROXY_ORIGINAL_ANTHROPIC_BASE_URL") or "").strip():
-        note("local endpoint chain already wired; leaving it in place")
-        return env
+        family_cores = {_port(env, me["core"]), _port(env, other["core"])}
+        if _url_port((env.get("ANTHROPIC_BASE_URL") or "").strip()) in family_cores:
+            note("local endpoint chain already wired; leaving it in place")
+            return env
+        env.pop("PROXY_ORIGINAL_ANTHROPIC_BASE_URL", None)
+        note("dropped stale PROXY_ORIGINAL_ANTHROPIC_BASE_URL "
+             "(base URL no longer points at a family core)")
 
     # --- plugin config defaults + migrations ------------------------------
     for key, value in me.get("defaults", {}).items():

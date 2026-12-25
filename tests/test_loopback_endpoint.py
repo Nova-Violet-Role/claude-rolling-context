@@ -111,6 +111,21 @@ def test_sibling_does_not_break_local_mode():
     check("chain untouched by sibling", e == snapshot, e)
 
 
+def test_stale_saved_original_does_not_wedge_wiring():
+    print(" hand-edited base after wiring: stale saved key drops, rewiring works")
+    e = reporter_env()
+    w("rolling-context", e)
+    e["ANTHROPIC_BASE_URL"] = "http://127.0.0.1:9999/v1"  # user moved their proxy
+    w("rolling-context", e)
+    check("new endpoint chained instead of wedged",
+          e.get("ANTHROPIC_BASE_URL") == "http://127.0.0.1:5588/v1",
+          e.get("ANTHROPIC_BASE_URL"))
+    check("saved original now the new endpoint",
+          e.get("PROXY_ORIGINAL_ANTHROPIC_BASE_URL") == "http://127.0.0.1:9999/v1")
+    check("upstream follows the new endpoint",
+          e.get("ROLLING_CONTEXT_UPSTREAM") == "http://127.0.0.1:9999/v1")
+
+
 def test_external_proxy_still_left_alone():
     print(" external corporate HTTPS_PROXY still wins over local mode")
     e = reporter_env(HTTPS_PROXY="http://corp:8080")
@@ -166,6 +181,7 @@ def main():
     test_idempotent_and_unwire()
     test_loopback_without_path()
     test_sibling_does_not_break_local_mode()
+    test_stale_saved_original_does_not_wedge_wiring()
     test_external_proxy_still_left_alone()
     test_stale_own_base_unchanged()
     test_forwarding_paths()
