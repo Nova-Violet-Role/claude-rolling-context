@@ -32,6 +32,7 @@ import os
 import ssl
 import logging
 import http.client
+import threading
 from collections import OrderedDict
 from urllib.parse import urlparse
 
@@ -306,6 +307,10 @@ class RollingCompressor:
         self.compression_count = 0
         self.total_tokens_saved = 0
         self._chunk_cache = OrderedDict()
+        # Compactions run concurrently on this shared instance; the
+        # cache's check-then-move and evict sequences are compound and
+        # need the lock even where single dict operations are atomic.
+        self._chunk_cache_lock = threading.Lock()
 
     def _count_chars(self, messages: list) -> int:
         """Count total characters across all messages."""
@@ -626,16 +631,18 @@ class RollingCompressor:
         return hashlib.sha256(raw.encode("utf-8", errors="replace")).hexdigest()
 
     def _chunk_cache_get(self, key: str):
-        if key in self._chunk_cache:
-            self._chunk_cache.move_to_end(key)
-            return self._chunk_cache[key]
-        return None
+        with self._chunk_cache_lock:
+            if key in self._chunk_cache:
+                self._chunk_cache.move_to_end(key)
+                return self._chunk_cache[key]
+            return None
 
     def _chunk_cache_put(self, key: str, summary: str):
-        self._chunk_cache[key] = summary
-        self._chunk_cache.move_to_end(key)
-        while len(self._chunk_cache) > CHUNK_CACHE_MAX:
-            self._chunk_cache.popitem(last=False)
+        with self._chunk_cache_lock:
+            self._chunk_cache[key] = summary
+            self._chunk_cache.move_to_end(key)
+            while len(self._chunk_cache) > CHUNK_CACHE_MAX:
+                self._chunk_cache.popitem(last=False)
 
     # ------------------------------------------------------------------
     # Native mode: clone the session's own request, append "compact this"
