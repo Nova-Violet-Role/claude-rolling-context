@@ -173,6 +173,32 @@ def _join_path(upstream_path: str, request_path: str) -> str:
     return upstream_path + request_path
 
 
+def _path_segments(path: str) -> list:
+    return [seg for seg in urlparse(path).path.split("/") if seg]
+
+
+def _upstream_path_for(request_path: str) -> str:
+    """The path to send upstream: the joined path, but never with the
+    upstream prefix applied twice (issue #16).
+
+    A client whose base URL was repointed at this core with its original
+    path preserved already sends paths carrying that prefix; joining again
+    would double it (/v1/v1/messages) and the user's own proxy would 404 a
+    route it served fine before we arrived. Modelled on segment lists in
+    the fork's Lean cover (LoopbackPath.lean): already-prefixed requests
+    forward unchanged, everything else gains the prefix exactly once."""
+    prefix = _path_segments(UPSTREAM_PATH)
+    if prefix and _path_segments(request_path)[:len(prefix)] == prefix:
+        return request_path
+    return _join_path(UPSTREAM_PATH, request_path)
+
+
+def _is_messages_path(path: str) -> bool:
+    """True for a /v1/messages request, under any upstream path prefix."""
+    segments = _path_segments(path)
+    return len(segments) >= 2 and segments[-2:] == ["v1", "messages"]
+
+
 compressor = RollingCompressor(
     trigger_tokens=TRIGGER_TOKENS,
     target_tokens=TARGET_TOKENS,
@@ -635,7 +661,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
 
         try:
             conn = _upstream_conn()
-            upstream_full_path = _join_path(UPSTREAM_PATH, self.path)
+            upstream_full_path = _upstream_path_for(self.path)
             conn.request(method, upstream_full_path, body=body if body else None, headers=headers)
             resp = conn.getresponse()
 
@@ -696,7 +722,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
     @_track_request("POST")
     def do_POST(self):
         log.info(f"[REQ] POST {self.path}")
-        if self.path.startswith("/v1/messages"):
+        if _is_messages_path(self.path):
             self._handle_messages()
         else:
             self._proxy_raw("POST")
@@ -1001,7 +1027,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
 
         try:
             conn = _upstream_conn()
-            upstream_full_path = _join_path(UPSTREAM_PATH, self.path)
+            upstream_full_path = _upstream_path_for(self.path)
             conn.request("POST", upstream_full_path, body=body, headers=headers)
             resp = conn.getresponse()
 

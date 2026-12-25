@@ -126,6 +126,22 @@ def wire_env(name: str, env: dict, ca_cert_path: str, notes=None) -> dict:
     other_name = next(n for n in PROXIES if n != name)
     other = PROXIES[other_name]
 
+    # A local plain-HTTP endpoint chain (issue #16, below) is already wired
+    # by one of the family: leave the whole env exactly as it is, whichever
+    # plugin is asking. Rewiring over it is how a working user proxy got
+    # its upstream silently replaced with api.anthropic.com. The chain is
+    # only real while the base URL still points at a family core; a saved
+    # original whose base was since edited by hand is stale bookkeeping,
+    # and honouring it would wedge every future wiring forever.
+    if (env.get("PROXY_ORIGINAL_ANTHROPIC_BASE_URL") or "").strip():
+        family_cores = {_port(env, me["core"]), _port(env, other["core"])}
+        if _url_port((env.get("ANTHROPIC_BASE_URL") or "").strip()) in family_cores:
+            note("local endpoint chain already wired; leaving it in place")
+            return env
+        env.pop("PROXY_ORIGINAL_ANTHROPIC_BASE_URL", None)
+        note("dropped stale PROXY_ORIGINAL_ANTHROPIC_BASE_URL "
+             "(base URL no longer points at a family core)")
+
     # --- plugin config defaults + migrations ------------------------------
     for key, value in me.get("defaults", {}).items():
         if key not in env:
@@ -145,6 +161,35 @@ def wire_env(name: str, env: dict, ca_cert_path: str, notes=None) -> dict:
     my_mitm_url = f"http://127.0.0.1:{my_mitm_port}"
     other_core_url = f"http://127.0.0.1:{other_core_port}"
     own_ports = {my_core_port, my_mitm_port}
+
+    # --- local plain-HTTP endpoint (issue #16) ----------------------------
+    # A user's own loopback gateway in ANTHROPIC_BASE_URL (their proxy,
+    # Ollama, LM Studio) speaks plain HTTP: there is no TLS for the MITM to
+    # terminate, and claiming HTTPS_PROXY hands those requests to a
+    # CONNECT-only listener that resets them. The working chain is the
+    # plaintext one: repoint the base URL at my core (original path
+    # preserved), make the original endpoint my upstream verbatim, and save
+    # the original so unwire restores it byte for byte. The Remote Control
+    # gate rationale for avoiding ANTHROPIC_BASE_URL does not apply: the
+    # user already runs a non-Anthropic base URL by choice, and we only
+    # change which loopback port it names. If anything else already owns
+    # HTTPS_PROXY (corporate hop, the sibling), this mode stays out of the
+    # way and the handling below decides, as before.
+    base0 = (env.get("ANTHROPIC_BASE_URL") or "").strip()
+    parsed0 = urlparse(base0) if base0 else None
+    cur_proxy0 = (env.get("HTTPS_PROXY") or "").strip()
+    if parsed0 is not None and parsed0.scheme == "http" \
+            and (parsed0.hostname or "").lower() in LOOPBACK \
+            and (parsed0.port or 80) not in (own_ports | {other_core_port, other_mitm_port}) \
+            and (not cur_proxy0 or _url_port(cur_proxy0) == my_mitm_port):
+        env["PROXY_ORIGINAL_ANTHROPIC_BASE_URL"] = base0
+        env["ANTHROPIC_BASE_URL"] = my_core_url + (parsed0.path or "").rstrip("/")
+        env[me["upstream"]] = base0
+        if _url_port(cur_proxy0) == my_mitm_port:
+            env.pop("HTTPS_PROXY", None)
+        note(f"local endpoint {base0} chained via {name} core "
+             f"({env['ANTHROPIC_BASE_URL']} -> {base0}); original saved for unwire")
+        return env
 
     # --- NODE_EXTRA_CA_CERTS: shared, must include our CA -----------------
     existing_ca = (env.get("NODE_EXTRA_CA_CERTS") or "").strip()
@@ -276,6 +321,16 @@ def unwire_env(name: str, env: dict, ca_cert_path: str, notes=None) -> dict:
         # sibling's core straight at what I was forwarding to.
         env[other["upstream"]] = my_upstream or DEFAULT_API
         note(f"{other['upstream']} -> {my_upstream or DEFAULT_API} (bypassing {name})")
+
+    # Local plain-HTTP endpoint chain (issue #16): if the base URL points at
+    # MY core, I wired that chain — restore the user's original endpoint
+    # exactly. If it points at the sibling's core, the chain is theirs and
+    # stays.
+    saved_original = (env.get("PROXY_ORIGINAL_ANTHROPIC_BASE_URL") or "").strip()
+    if saved_original and _url_port((env.get("ANTHROPIC_BASE_URL") or "").strip()) == my_core_port:
+        env["ANTHROPIC_BASE_URL"] = saved_original
+        env.pop("PROXY_ORIGINAL_ANTHROPIC_BASE_URL", None)
+        note(f"restored ANTHROPIC_BASE_URL = {saved_original} (local endpoint chain removed)")
 
     env.pop(me["upstream"], None)
 

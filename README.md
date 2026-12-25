@@ -345,6 +345,8 @@ Claude Code  ──HTTPS_PROXY──►  Rolling Context MITM (:5590)  ──►
 
 If `ANTHROPIC_BASE_URL` is already set to a custom endpoint when you install, the plugin keeps it as the host Claude Code talks to, saves it as `ROLLING_CONTEXT_UPSTREAM`, and has the MITM front-end intercept that host too — so your endpoint is still reached and bodies are still rewritten. No manual config needed.
 
+A plain-HTTP loopback endpoint (your own proxy on `http://127.0.0.1:<port>`, Ollama, LM Studio, …) chains in plaintext instead, since there is no TLS for the MITM to terminate: `ANTHROPIC_BASE_URL` is repointed at the Rolling Context core with your original path preserved, your endpoint becomes `ROLLING_CONTEXT_UPSTREAM`, and the original value is saved so uninstalling restores it byte for byte. The core recognizes message requests under your path prefix and never doubles it when forwarding.
+
 You can also set it explicitly:
 ```bash
 export ROLLING_CONTEXT_UPSTREAM=http://localhost:8080  # your existing proxy
